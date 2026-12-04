@@ -39,20 +39,6 @@ requirements.txt 固定 FastAPI、Uvicorn、HTTPX 和 Matplotlib 的依赖版本
 .\.venv\Scripts\python.exe experiments.py regression --output output/regression-new
 ```
 
-`unit` 使用标准库 unittest，集中运行 28 项测试，结果写入 `test_results.json`。覆盖原有事务与租约机制，以及本地配置、模型鉴权、结构化响应、错误分类和长模型请求期间持续续租。测试使用独立配置，避免读取用户真实密钥。
-
-`regression` 使用真实 HTTP 和独立进程验证：
-
-| 场景 | 检查内容 |
-| --- | --- |
-| normal | 两个分析步骤完成后才汇总，最后归档一次 |
-| crash | 终止 Agent 后接管，已完成 prepare 不重新执行 |
-| response_loss | 工具已提交后让首个响应超时，重试复用业务结果；更换内容返回参数冲突 |
-| stale | 捕获后终止旧 Agent，只重放一次旧结果；严格模式拒绝旧代次 |
-| coordinator_restart | max_retries=0 的最后一次尝试被中断后仍可恢复；保存的步骤结果保持不变 |
-
-同一目录已有实验数据库时，命令会要求换一个新输出目录，保留已有结果。
-
 ## 快速开始与 DeepSeek 接入
 
 完成安装后，在项目目录运行以下命令。
