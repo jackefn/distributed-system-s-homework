@@ -10,6 +10,8 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+import os
+from telemetry import Recorder, RequestObserver, monitor_loop
 import time
 import uuid
 
@@ -92,18 +94,36 @@ def open_db(path):
 
 
 @contextmanager
-def transaction(db):
+def transaction(db, recorder=None):
     cursor = db.cursor()
-    cursor.execute("BEGIN IMMEDIATE")
+    started = time.monotonic_ns()
+    acquired = finished_body = ended = started
+    outcome = "ok"
     try:
-        yield cursor
-        db.execute("COMMIT")
-    except BaseException:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
+        cursor.execute("BEGIN IMMEDIATE")
+        acquired = time.monotonic_ns()
+        try:
+            yield cursor
+            finished_body = time.monotonic_ns()
+            db.execute("COMMIT")
+        except BaseException:
+            finished_body = time.monotonic_ns()
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+    except BaseException as exc:
+        outcome = type(exc).__name__
+        if acquired == started:
+            acquired = finished_body = time.monotonic_ns()
         raise
     finally:
+        ended = time.monotonic_ns()
         cursor.close()
+        if recorder:
+            recorder.record("transaction", started, ended, status=outcome,
+                            detail={"begin_wait_ms": (acquired-started)/1e6,
+                                    "body_ms": (finished_body-acquired)/1e6,
+                                    "commit_or_rollback_ms": (ended-finished_body)/1e6})
 
 
 def error(code, message):
@@ -133,10 +153,11 @@ class Runtime:
         TopologicalSorter({key: val["deps"] for key, val in WORKFLOW.items()}).prepare()
         self.db = open_db(db_path)
         self.db.executescript(COORDINATOR_SCHEMA)
+        self.telemetry = Recorder.from_env("coordinator")
         self.renew_stats = {"requests": 0, "success": 0, "rejected": 0, "processing_ns": 0}
 
     def _tx(self):
-        return transaction(self.db)
+        return transaction(self.db, self.telemetry)
 
     def _emit(self, cursor, kind, task_id, step_id=None, epoch=None, **details):
         cursor.execute("INSERT INTO events(task_id,step_id,epoch,kind,at_utc,at_mono_ns,details_json) "
@@ -404,11 +425,23 @@ class Runtime:
             event = dict(row); event["details"] = json.loads(event.pop("details_json")); rows.append(event)
         return rows
 
+    def progress(self, after_seq=0, limit=2000, include_created=False):
+        integer(after_seq, "after_seq")
+        integer(limit, "limit", 1)
+        if limit > 10000:
+            raise ValueError("limit must not exceed 10000")
+        kinds = "'TASK_CREATED','TASK_SUCCEEDED','TASK_FAILED'" if include_created else "'TASK_SUCCEEDED','TASK_FAILED'"
+        return [dict(row) for row in self.db.execute(
+            "SELECT e.seq,e.task_id,e.kind,e.at_mono_ns,t.experiment_id FROM events e JOIN tasks t USING(task_id) "
+            f"WHERE e.seq>? AND e.kind IN ({kinds}) ORDER BY e.seq LIMIT ?", (after_seq, limit))]
+
     def stats(self):
         return dict(self.renew_stats)
 
     def close(self):
         self.db.close()
+        if self.telemetry:
+            self.telemetry.close()
 
 
 async def reaper_loop(runtime, scan_interval):
@@ -425,12 +458,16 @@ def create_app(runtime, scan_interval=.1):
         runtime.recover_startup()
         task = asyncio.create_task(reaper_loop(runtime, scan_interval))
         app.state.reaper = task
+        monitor = asyncio.create_task(monitor_loop(runtime.telemetry)) if runtime.telemetry else None
         try:
             yield
         finally:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+            if monitor:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
             runtime.close()
 
     app = FastAPI(title="多 Agent 可靠执行协调器", lifespan=lifespan)
@@ -456,6 +493,10 @@ def create_app(runtime, scan_interval=.1):
     async def events(task_id: str | None = None, experiment_id: str | None = None, after_seq: int = 0):
         return respond(runtime.read_events, task_id, experiment_id, after_seq)
 
+    @app.get("/progress")
+    async def progress(after_seq: int = 0, limit: int = 2000, include_created: bool = False):
+        return respond(runtime.progress, after_seq, limit, include_created)
+
     @app.get("/stats")
     async def stats():
         return runtime.stats()
@@ -476,6 +517,8 @@ def create_app(runtime, scan_interval=.1):
     async def failure(body: dict):
         return respond(runtime.fail_step, *(body.get(k) for k in ("task_id", "step_id", "agent_id", "epoch", "error", "retryable")))
 
+    if runtime.telemetry:
+        app.add_middleware(RequestObserver, recorder=runtime.telemetry)
     return app
 
 

@@ -1,6 +1,6 @@
 # 多 Agent 可靠执行中间件
 
-四个 Python 脚本实现固定菱形工作流、步骤检查点、租约接管、执行代次校验和工具端事务去重。Agent 可选择 Mock 或 DeepSeek；协调器和归档工具在本地运行，状态和业务结果分别存入两个 SQLite 数据库。
+核心服务实现固定菱形工作流、步骤检查点、租约接管、执行代次校验和工具端事务去重，并提供实验驱动和可选观测。Agent 可选择 Mock 或 DeepSeek；协调器和归档工具在本地运行，状态和业务结果分别存入两个 SQLite 数据库。
 
 ## 仓库结构
 
@@ -10,11 +10,16 @@
 ├── agent.py
 ├── tool.py
 ├── experiments.py
+├── benchmark.py
+├── telemetry.py
+├── test_supplement.py
+├── requirements-experiments.txt
+├── requirements-analysis.txt
 ├── requirements.txt
 └── README.md
 ```
 
-四个脚本放在同一目录，测试和故障注入入口包含在 experiments.py 中。运行时自动创建数据库与实验输出；使用 DeepSeek 时，在本地另行创建 deepseek.local.json。
+脚本放在同一目录，测试和原有故障回归入口位于 experiments.py，并发压测入口位于 benchmark.py。运行时自动创建数据库与实验输出；使用 DeepSeek 时，在本地另行创建 deepseek.local.json。
 
 ## 安装
 
@@ -49,7 +54,7 @@ requirements.txt 固定 FastAPI、Uvicorn、HTTPX 和 Matplotlib 的依赖版本
 .\.venv\Scripts\python.exe experiments.py demo --backend mock --output output/mock_demo_01
 ```
 
-看到 `SUCCEEDED backend=mock` 和 `reports archived: 1`，表示 Python 环境、本地 HTTP、SQLite 和工作流已经连通。程序会自动启动并关闭协调器、工具服务和一个 Agent，无需手动打开三个终端。
+看到 `SUCCEEDED backend=mock` 和 `reports archived: 1`，表示 Python 环境、本地 HTTP、SQLite 和工作流已经连通。程序会自动启动并关闭协调器、工具服务和两个 Agent；可用 --demo-agents 调整 Agent 数，无需手动打开多个终端。
 
 **第二步：创建本地配置文件，并独立检查模型。**
 

@@ -5,6 +5,7 @@ import argparse
 import csv
 import json
 import multiprocessing as mp
+import os
 from pathlib import Path
 import queue
 import random
@@ -60,7 +61,10 @@ def _launch(handles, role):
             if settings.get(key):
                 args.append(flag)
     log = (work_dir / f"{role}.log").open("ab")
-    process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT,
+    environment = dict(os.environ)
+    if settings.get("telemetry"):
+        environment["DISTRIBUTED_TELEMETRY_DIR"] = str((work_dir / "telemetry").resolve())
+    process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=environment,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     handles["services"][role] = process
     handles["logs"].append(log)
@@ -105,12 +109,14 @@ def start_agents(settings, control=None):
                   "model": settings.get("model"), "model_base_url": settings.get("model_base_url"),
                   "model_timeout": settings.get("model_timeout", 60),
                   "max_model_tokens": settings.get("max_model_tokens", 1200),
-                  "model_config": settings.get("model_config")}
+                  "model_config": settings.get("model_config"),
+                  "poll_interval": settings.get("poll_interval", .05),
+                  "telemetry_dir": str(handles["work_dir"] / "telemetry") if settings.get("telemetry") else None}
         ctl = {"gate": gate, "commands": commands, "notifications": handles["notifications"],
                "mode": "recovery" if settings.get("recovery") else "pause",
                "pause_point": "mid_compute" if settings.get("ttl_mode") else "before_result",
                "pause_step": "analyze_a"}
-        process = handles["ctx"].Process(target=run_agent, args=(config, ctl), daemon=True)
+        process = handles["ctx"].Process(target=run_agent, args=(config, None if settings.get("ungated") else ctl), daemon=True)
         process.start()
         handles["agents"][process.pid] = {"process": process, "gate": gate, "commands": commands}
         started.append(process)
@@ -530,15 +536,17 @@ def run_safety(settings, output_dir):
 
 
 def run_demo(settings, output_dir):
-    """启动一次无故障完整任务，生成便于查看的报告 JSON 后关闭子进程。"""
-    config = {**settings, "agents": 1, "duration": 0, "max_retries": 2,
-              "show_progress": True,
+    """Run a real or Mock demo, optionally losing the first archive response."""
+    scenario = settings.get("demo_scenario", "normal")
+    config = {**settings, "agents": settings.get("demo_agents", 2), "duration": 0, "max_retries": 2,
+              "show_progress": True, "ungated": True,
+              "drop_rate": 1 if scenario == "response_loss" else 0,
               "retry_delay": 2 if settings["backend"] == "deepseek" else 0}
     print(f"Starting local services; backend={config['backend']}", flush=True)
     handles = start_services(output_dir, config)
     try:
         start_agents(config, handles)
-        result = run_case("normal", config, handles)
+        result = run_case(scenario, config, handles)
         export_results([result], output_dir, trace=True)
         if result["row"]["status"] != "SUCCEEDED":
             errors = [step["last_error"] for task in result["tasks"] for step in task["steps"].values() if step["last_error"]]
@@ -1060,6 +1068,9 @@ def run_unit(output_dir):
 
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls)
                                for cls in (RuntimeTests, ToolTests, AsyncTests))
+    from test_supplement import MeasurementTests, AsyncMeasurementTests
+    for cls in (MeasurementTests, AsyncMeasurementTests):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(cls))
     result = unittest.TextTestRunner(verbosity=2, stream=sys.stdout).run(suite)
     directory = Path(output_dir); directory.mkdir(parents=True, exist_ok=True)
     (directory / "test_results.json").write_text(json.dumps(
@@ -1086,6 +1097,10 @@ def main():
     parser.add_argument("--pause-duration", type=float, default=3)
     parser.add_argument("--max-total-claims", type=int, default=40)
     parser.add_argument("--case-timeout", type=float, default=60)
+    parser.add_argument("--demo-agents", type=int, default=2)
+    parser.add_argument("--demo-scenario", choices=["normal", "response_loss"], default="normal")
+    parser.add_argument("--telemetry", action="store_true")
+    parser.add_argument("--poll-interval", type=float, default=.05)
     parser.add_argument("--backend", choices=["mock", "deepseek"], default="mock", help="仅 demo 可启用真实模型")
     parser.add_argument("--model")
     parser.add_argument("--model-base-url")
@@ -1125,7 +1140,9 @@ def main():
         settings.update(backend=args.backend, model=args.model, model_base_url=args.model_base_url,
                         model_timeout=args.model_timeout, max_model_tokens=args.max_model_tokens,
                         model_config=str(Path(args.model_config).expanduser().resolve()) if args.model_config else None,
-                        subject=args.subject, documents=args.document)
+                        subject=args.subject, documents=args.document,
+                        demo_agents=args.demo_agents, demo_scenario=args.demo_scenario,
+                        telemetry=args.telemetry, poll_interval=args.poll_interval)
         run_demo(settings, args.output)
         return
     if args.repeats < 1 or args.max_total_claims < 4:

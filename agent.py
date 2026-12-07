@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextvars import ContextVar
+import time
 from contextlib import suppress
 import json
 import os
@@ -13,6 +15,10 @@ import uuid
 import httpx
 
 from coordinator import encode, finite_number, integer, text
+from telemetry import Recorder
+
+_ATTEMPT = ContextVar("attempt", default={})
+_RENEW_PHASE = ContextVar("renew_phase", default="background")
 
 
 class RetryableError(Exception):
@@ -51,7 +57,8 @@ class AgentWorker:
     def __init__(self, coordinator_url, tool_url, capabilities, concurrency,
                  renew_interval=None, tool_timeout=None, rpc_timeout=None, control=None,
                  backend="mock", model=None, model_base_url=None, model_timeout=60,
-                 max_model_tokens=1200, model_config=None):
+                 max_model_tokens=1200, model_config=None, poll_interval=.05,
+                 recorder=None):
         self.coordinator_url, self.tool_url = coordinator_url.rstrip("/"), tool_url.rstrip("/")
         if not isinstance(capabilities, list) or not capabilities:
             raise ValueError("capabilities 必须非空")
@@ -80,6 +87,9 @@ class AgentWorker:
             raise ValueError("请在 deepseek.local.json 中填写 api_key，或设置 DEEPSEEK_API_KEY")
         self.agent_id, self.control, self.paused_tasks = str(uuid.uuid4()), control, set()
         self.client = httpx.AsyncClient(trust_env=False)
+        self.poll_interval = finite_number(poll_interval, "poll_interval")
+        self.recorder = recorder
+        self.active = {}
 
     def _configure(self, ttl):
         defaults = (ttl / 3, min(1., ttl / 5), min(1., ttl / 5))
@@ -88,14 +98,32 @@ class AgentWorker:
             raise ValueError("续租间隔和请求超时必须小于 lease_ttl/2")
         self.renew_interval, self.tool_timeout, self.rpc_timeout = values
 
+    def _record(self, kind, start, end=None, **fields):
+        if self.recorder:
+            identity = _ATTEMPT.get()
+            self.recorder.record(kind, start, end, agent_id=self.agent_id,
+                                 **{k: identity[k] for k in ("task_id", "step_id", "epoch") if k in identity},
+                                 **fields)
+
     def _notify(self, event, **fields):
+        self._record("agent", time.monotonic_ns(), operation=event)
         if self.control:
             self.control["notifications"].put({"event": event, "pid": os.getpid(),
                                                 "agent_id": self.agent_id, **fields})
 
     async def _post(self, base, path, body, timeout):
-        async with asyncio.timeout(timeout):
-            return await self.client.post(base + path, json=body, timeout=timeout)
+        started, status = time.monotonic_ns(), "cancelled"
+        try:
+            async with asyncio.timeout(timeout):
+                response = await self.client.post(base + path, json=body, timeout=timeout)
+            status = response.status_code
+            return response
+        except (httpx.TransportError, TimeoutError) as exc:
+            status = type(exc).__name__
+            raise
+        finally:
+            operation = "renew_" + _RENEW_PHASE.get() if path == "/renew" else path
+            self._record("http_client", started, operation=operation, status=status)
 
     def _identity(self, assignment):
         return {"task_id": assignment["task_id"], "step_id": assignment["step_id"],
@@ -119,7 +147,7 @@ class AgentWorker:
                 if response.status_code >= 500:
                     await asyncio.sleep(.1); continue
                 if response.status_code == 204:
-                    await asyncio.sleep(.05); continue
+                    await asyncio.sleep(self.poll_interval); continue
                 response.raise_for_status()
                 assignment = response.json()
                 self._configure(assignment["lease_ttl_seconds"])
@@ -132,6 +160,16 @@ class AgentWorker:
                 self._notify("idle", task_id=assignment["task_id"])
 
     async def run_step(self, assignment):
+        token = _ATTEMPT.set(self._identity(assignment))
+        key = (assignment["task_id"], assignment["step_id"], assignment["epoch"])
+        self.active[key] = assignment
+        try:
+            return await self._run_step(assignment)
+        finally:
+            self.active.pop(key, None)
+            _ATTEMPT.reset(token)
+
+    async def _run_step(self, assignment):
         self._configure(assignment["lease_ttl_seconds"])
         work = asyncio.create_task(self.execute(assignment))
         renewal = asyncio.create_task(self.renew_loop(assignment))
@@ -152,7 +190,11 @@ class AgentWorker:
             renewal.cancel()
             with suppress(asyncio.CancelledError):
                 await renewal
-            await self.renew_once(assignment)
+            renewal_token = _RENEW_PHASE.set("final")
+            try:
+                await self.renew_once(assignment)
+            finally:
+                _RENEW_PHASE.reset(renewal_token)
             try:
                 response = await self._post(self.coordinator_url, path, body, self.rpc_timeout)
                 if response.status_code == 409:
@@ -208,7 +250,20 @@ class AgentWorker:
         raise FatalError(f"未知步骤能力: {kind}")
 
     async def model_json(self, instruction, payload, fields):
-        """模型调用使用独立预算；异步等待期间保留后台租约续期。"""
+        """Record every model attempt, including errors, without recording authentication."""
+        started, status, audit = time.monotonic_ns(), "cancelled", {}
+        try:
+            result = await self._model_json(instruction, payload, fields, audit)
+            status = "success"
+            return result
+        except (RetryableError, FatalError) as exc:
+            status = type(exc).__name__
+            audit["error"] = str(exc)
+            raise
+        finally:
+            self._record("model", started, operation=self.model, status=status, detail=audit)
+
+    async def _model_json(self, instruction, payload, fields, audit):
         example = {field: f"这里填写{field}文本" for field in fields}
         request = {
             "model": self.model,
@@ -221,6 +276,8 @@ class AgentWorker:
             "stream": False,
             "max_tokens": self.max_model_tokens,
         }
+        audit["request"] = request
+        audit["started_utc"] = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
         try:
             async with asyncio.timeout(self.model_timeout):
                 response = await self.client.post(self.model_base_url + "/chat/completions", json=request,
@@ -229,6 +286,11 @@ class AgentWorker:
         except (httpx.TransportError, TimeoutError) as exc:
             raise RetryableError("模型请求超时或连接失败；检查网络、基础地址和 model_timeout") from exc
         status = response.status_code
+        audit["http_status"] = status
+        try:
+            audit["response"] = response.json()
+        except ValueError:
+            audit["response_text"] = response.text
         if status == 429 or status == 408 or status >= 500:
             raise RetryableError(f"模型服务暂时不可用（HTTP {status}），由步骤重试处理")
         if status != 200:
@@ -323,7 +385,14 @@ class AgentWorker:
 
 
 def run_agent(config, control=None):
-    asyncio.run(AgentWorker(**config, control=control).run())
+    config = dict(config)
+    directory = config.pop("telemetry_dir", None)
+    recorder = Recorder(directory, "agent") if directory else None
+    try:
+        asyncio.run(AgentWorker(**config, control=control, recorder=recorder).run())
+    finally:
+        if recorder:
+            recorder.close()
 
 
 async def check_model(config):
@@ -342,6 +411,7 @@ def main():
     parser.add_argument("--tool", default="http://127.0.0.1:8001")
     parser.add_argument("--capabilities", default="prepare,analyze,summarize,archive")
     parser.add_argument("--concurrency", type=int, default=1)
+    parser.add_argument("--poll-interval", type=float, default=.05)
     parser.add_argument("--renew-interval", type=float)
     parser.add_argument("--tool-timeout", type=float)
     parser.add_argument("--rpc-timeout", type=float)
@@ -355,6 +425,7 @@ def main():
     args = parser.parse_args()
     config = {"coordinator_url": args.coordinator, "tool_url": args.tool,
               "capabilities": args.capabilities.split(","), "concurrency": args.concurrency,
+              "poll_interval": args.poll_interval,
               "renew_interval": args.renew_interval, "tool_timeout": args.tool_timeout,
               "rpc_timeout": args.rpc_timeout, "backend": args.backend, "model": args.model,
               "model_base_url": args.model_base_url, "model_timeout": args.model_timeout,

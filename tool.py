@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 import hashlib
 import json
 import random
+import os
+from telemetry import Recorder, RequestObserver, monitor_loop
 
 from fastapi import FastAPI
 import uvicorn
@@ -38,6 +40,7 @@ class ToolStore:
         self.db = open_db(db_path)
         self.db.executescript(TOOL_SCHEMA)
         self.dedup, self.fencing = dedup, fencing
+        self.telemetry = Recorder.from_env("tool")
 
     def apply(self, call):
         task_id = text(call.get("task_id"), "task_id")
@@ -51,7 +54,7 @@ class ToolStore:
             raise ValueError("report 必须是 JSON 对象")
         report_json = encode(report)
         digest = hashlib.sha256(report_json.encode("utf-8")).hexdigest()
-        with transaction(self.db) as cur:
+        with transaction(self.db, self.telemetry) as cur:
             previous = cur.execute("SELECT * FROM tool_calls WHERE logical_call_id=?", (call_id,)).fetchone()
             if previous and self.fencing and epoch < previous["max_epoch"]:
                 kind, result = "STALE_TOOL_REJECTED", error("LEASE_LOST", "工具已见到更新的执行代次")
@@ -84,7 +87,7 @@ class ToolStore:
                 text(task_id, "task_id")
         where = "" if task_ids is None else " WHERE task_id IN (" + ",".join("?" for _ in task_ids) + ")"
         params = task_ids or []
-        with transaction(self.db) as cur:
+        with transaction(self.db, self.telemetry) as cur:
             calls = [dict(row) for row in cur.execute("SELECT * FROM tool_calls" + where, params)]
             reports = [dict(row) for row in cur.execute(
                 "SELECT r.* FROM reports r JOIN tool_calls c USING(logical_call_id)" + where + " ORDER BY r.report_id", params)]
@@ -100,6 +103,8 @@ class ToolStore:
 
     def close(self):
         self.db.close()
+        if self.telemetry:
+            self.telemetry.close()
 
 
 def create_app(store, response_delay=1.5, drop_response_rate=0.0, seed=0):
@@ -111,9 +116,13 @@ def create_app(store, response_delay=1.5, drop_response_rate=0.0, seed=0):
 
     @asynccontextmanager
     async def lifespan(app):
+        monitor = asyncio.create_task(monitor_loop(store.telemetry)) if store.telemetry else None
         try:
             yield
         finally:
+            if monitor:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
             store.close()
 
     app = FastAPI(title="幂等报告工具", lifespan=lifespan)
@@ -137,6 +146,8 @@ def create_app(store, response_delay=1.5, drop_response_rate=0.0, seed=0):
     async def snapshot(task_ids: str | None = None, after_seq: int = 0):
         return respond(store.snapshot, None if task_ids is None else task_ids.split(","), after_seq)
 
+    if store.telemetry:
+        app.add_middleware(RequestObserver, recorder=store.telemetry)
     return app
 
 
